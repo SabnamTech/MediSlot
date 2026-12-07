@@ -1,10 +1,13 @@
 
+const { randomUUID } = require("crypto");
+
 const { DynamoDBClient } = require("@aws-sdk/client-dynamodb");
 
 const {
   DynamoDBDocumentClient,
   GetCommand,
-  PutCommand
+  PutCommand,
+  DeleteCommand
 } = require("@aws-sdk/lib-dynamodb");
 
 const bcrypt = require("bcryptjs");
@@ -17,6 +20,8 @@ const client = new DynamoDBClient({
 const db = DynamoDBDocumentClient.from(client);
 
 const USERS_TABLE = process.env.USERS_TABLE;
+const APPOINTMENTS_TABLE = process.env.APPOINTMENTS_TABLE;
+const SLOTS_TABLE = process.env.SLOTS_TABLE;
 const JWT_SECRET = process.env.JWT_SECRET;
 
 const headers = {
@@ -54,9 +59,8 @@ exports.handler = async (event) => {
     }
 
     if (!USERS_TABLE || !JWT_SECRET) {
-      console.error("Required environment variables are missing.");
       return response(500, {
-        message: "Server configuration error"
+        message: "User table or authentication configuration is missing."
       });
     }
 
@@ -87,15 +91,9 @@ exports.handler = async (event) => {
         });
       }
 
-      if (password.length < 8) {
+      if (password.length < 8 || fullName.length > 100) {
         return response(400, {
-          message: "Password must be at least 8 characters."
-        });
-      }
-
-      if (fullName.length > 100) {
-        return response(400, {
-          message: "Name is too long."
+          message: "Invalid name or password."
         });
       }
 
@@ -214,6 +212,171 @@ exports.handler = async (event) => {
       });
     }
 
+    // CREATE APPOINTMENT
+    if (path === "/appointments" && method === "POST") {
+      if (!APPOINTMENTS_TABLE || !SLOTS_TABLE) {
+        return response(500, {
+          message: "Appointment or slot table configuration is missing."
+        });
+      }
+
+      // Verify the patient's login token.
+      const authHeader =
+        event.headers?.authorization ||
+        event.headers?.Authorization ||
+        "";
+
+      if (!authHeader.startsWith("Bearer ")) {
+        return response(401, {
+          message: "Please log in before booking an appointment."
+        });
+      }
+
+      let loggedInUser;
+
+      try {
+        loggedInUser = jwt.verify(
+          authHeader.substring(7),
+          JWT_SECRET
+        );
+      } catch (error) {
+        return response(401, {
+          message: "Your login session is invalid or expired."
+        });
+      }
+
+      if (loggedInUser.role !== "Patient") {
+        return response(403, {
+          message: "Only patients can book appointments."
+        });
+      }
+
+      const body = JSON.parse(event.body || "{}");
+
+      const patientName = String(
+        loggedInUser.fullName || ""
+      ).trim();
+
+      const mobile = String(body.mobile || "").trim();
+      const doctor = String(body.doctor || "").trim();
+      const date = String(body.date || "").trim();
+      const time = String(body.time || "").trim();
+
+      const allowedDoctors = [
+        "Dr. Sharma",
+        "Dr. Das",
+        "Dr. Ahmed"
+      ];
+
+      const allowedTimes = [
+        "10:00 AM",
+        "11:00 AM",
+        "12:00 PM",
+        "2:00 PM",
+        "3:00 PM"
+      ];
+
+      if (
+        !patientName ||
+        !/^[0-9]{10}$/.test(mobile) ||
+        !allowedDoctors.includes(doctor) ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+        !allowedTimes.includes(time)
+      ) {
+        return response(400, {
+          message: "Please provide valid appointment details."
+        });
+      }
+
+      const selectedDate = new Date(`${date}T00:00:00Z`);
+      const today = new Date();
+      today.setUTCHours(0, 0, 0, 0);
+
+      if (
+        Number.isNaN(selectedDate.getTime()) ||
+        selectedDate.toISOString().slice(0, 10) !== date ||
+        selectedDate < today
+      ) {
+        return response(400, {
+          message: "Please select a valid future date or today."
+        });
+      }
+
+      const appointmentId = randomUUID();
+      const slotKey = `${doctor}#${date}#${time}`;
+
+      const appointment = {
+        appointmentId,
+        patientEmail: loggedInUser.email,
+        patientName,
+        mobile,
+        doctor,
+        date,
+        time,
+        status: "Requested",
+        createdAt: new Date().toISOString()
+      };
+
+      // Reserve the selected slot only if it is still available.
+      try {
+        await db.send(
+          new PutCommand({
+            TableName: SLOTS_TABLE,
+            Item: {
+              slotKey,
+              appointmentId,
+              doctor,
+              date,
+              time,
+              createdAt: new Date().toISOString()
+            },
+            ConditionExpression: "attribute_not_exists(slotKey)"
+          })
+        );
+      } catch (error) {
+        if (error.name === "ConditionalCheckFailedException") {
+          return response(409, {
+            message: "This appointment slot is already booked. Please choose another time."
+          });
+        }
+        throw error;
+      }
+
+      // Save appointment details.
+      try {
+        await db.send(
+          new PutCommand({
+            TableName: APPOINTMENTS_TABLE,
+            Item: appointment,
+            ConditionExpression: "attribute_not_exists(appointmentId)"
+          })
+        );
+      } catch (error) {
+        // Release the reserved slot if saving the appointment fails.
+        try {
+          await db.send(
+            new DeleteCommand({
+              TableName: SLOTS_TABLE,
+              Key: { slotKey },
+              ConditionExpression: "appointmentId = :id",
+              ExpressionAttributeValues: {
+                ":id": appointmentId
+              }
+            })
+          );
+        } catch (cleanupError) {
+          console.error("Slot cleanup error:", cleanupError);
+        }
+
+        throw error;
+      }
+
+      return response(201, {
+        message: "Appointment booked successfully.",
+        appointment
+      });
+    }
+
     return response(404, {
       message: "Route not found."
     });
@@ -221,7 +384,7 @@ exports.handler = async (event) => {
   } catch (error) {
     if (error.name === "ConditionalCheckFailedException") {
       return response(409, {
-        message: "An account with this email already exists."
+        message: "This record already exists."
       });
     }
 
